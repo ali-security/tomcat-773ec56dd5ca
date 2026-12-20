@@ -271,9 +271,11 @@ class Http2Parser {
         swallow(streamId, padLength, true, buffer);
 
         if (Flags.isEndOfHeaders(flags)) {
-            onHeadersComplete(streamId);
+            completeHeaderBlock(streamId);
         } else {
             headersCurrentStream = streamId;
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
         }
     }
 
@@ -439,7 +441,10 @@ class Http2Parser {
 
         if (endOfHeaders) {
             headersCurrentStream = -1;
-            onHeadersComplete(streamId);
+            completeHeaderBlock(streamId);
+        } else {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
         }
     }
 
@@ -578,7 +583,20 @@ class Http2Parser {
     }
 
 
-    protected void onHeadersComplete(int streamId) throws Http2Exception {
+    /**
+     * Complete a header block once the frame with the END_HEADERS flag has been read.
+     * <p>
+     * Any bytes left in the header buffer at this point are an HPACK field that is truncated at the end of the
+     * block. That is a decoding error and RFC 9113, section 4.3 requires it to be treated as a connection error of
+     * type COMPRESSION_ERROR. It has to be checked before the headers are validated. Otherwise a stream error
+     * recorded during decoding (e.g. a header limit) would be reported instead and the connection, whose HPACK state
+     * can no longer be trusted, would remain in use.
+     *
+     * @param streamId The stream the header block belongs to
+     *
+     * @throws Http2Exception If the header block could not be decoded or the headers are not valid
+     */
+    private void completeHeaderBlock(int streamId) throws Http2Exception {
         // Any left over data is a compression error
         if (headerReadBuffer.position() > 0) {
             throw new ConnectionException(
@@ -586,20 +604,31 @@ class Http2Parser {
                     Http2Error.COMPRESSION_ERROR);
         }
 
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
+        try {
+            // Validate the headers once complete
+            hpackDecoder.getHeaderEmitter().validateHeaders();
 
-        synchronized (output) {
-            output.headersEnd(streamId);
+            synchronized (output) {
+                output.headersEnd(streamId);
 
-            if (headersEndStream) {
-                output.receivedEndOfStream(streamId);
-                headersEndStream = false;
+                if (headersEndStream) {
+                    output.receivedEndOfStream(streamId);
+                    headersEndStream = false;
+                }
             }
+        } catch (StreamException se) {
+            // The block is abandoned. The header buffer is known to be empty but reset the end of stream flag and
+            // the buffer if it was expanded, as happens when a block completes normally.
+            afterHeadersCompleteCleanUp();
+            throw se;
         }
 
+        afterHeadersCompleteCleanUp();
+    }
+
+
+    private void afterHeadersCompleteCleanUp() {
+        headersEndStream = false;
         // Reset size for new request if the buffer was previously expanded
         if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
             headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
