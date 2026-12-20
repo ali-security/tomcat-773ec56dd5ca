@@ -104,11 +104,16 @@ public class TestHttp2UpgradeHandler extends Http2TestBase {
             buildPostRequest(frameHeader, headersPayload, false, dataFrameHeader, dataFramePayload, null, stream);
             writeFrame(frameHeader, headersPayload);
 
-            // 500 response (triggered by IOException trying to read body that never arrived)
+            // Error response (triggered by IOException trying to read body
+            // that never arrived).
+            // BadRequestException (9.0.83+) is absent in this version, but the
+            // CVE-2023-46589 backport sends SC_BAD_REQUEST for the failed body
+            // read and StandardWrapperValve does not overwrite a status that is
+            // already >= 400, so the reference's 400 is expected here.
             parser.readFrame(true);
             Assert.assertTrue(output.getTrace(), output.getTrace().startsWith(
                     stream + "-HeadersStart\n" +
-                    stream + "-Header-[:status]-[500]\n"));
+                    stream + "-Header-[:status]-[400]\n"));
             output.clearTrace();
 
             // reset frame
